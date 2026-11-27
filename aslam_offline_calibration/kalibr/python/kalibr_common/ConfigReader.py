@@ -529,8 +529,9 @@ class ImuSetParameters(ParametersBase):
 
 
 class CalibrationTargetParameters(ParametersBase):
-    def __init__(self, yamlFile, createYaml=False):
+    def __init__(self, yamlFile, createYaml=False, defaultSubpixWindowHalfSize=2):
         ParametersBase.__init__(self, yamlFile, "CalibrationTargetConfig", createYaml)
+        self.defaultSubpixWindowHalfSize = defaultSubpixWindowHalfSize
         
     ###################################################
     # Accessors
@@ -619,7 +620,7 @@ class CalibrationTargetParameters(ParametersBase):
             if not isinstance(tagSpacing,float) or tagSpacing <= 0.0:
                 errList.append("invalid tagSpacing (float)")
                 
-            window = self.data.get('subpixWindowHalfSize', 2)
+            window = self.data.get('subpixWindowHalfSize', self.defaultSubpixWindowHalfSize)
             if type(window) is not int or not 1 <= window <= 10:
                 self.raiseError('subpixWindowHalfSize must be an integer from 1 to 10')
             targetParams = {'subpixWindowHalfSize': window,
@@ -654,6 +655,8 @@ class CalibrationTargetParameters(ParametersBase):
             print("    Cols: {0}".format(targetParams['tagCols']), file=dest)
             print("    Size: {0} [m]".format(targetParams['tagSize']), file=dest)
             print("    Spacing {0} [m]".format( targetParams['tagSize']*targetParams['tagSpacing'] ), file=dest)
+            width = 2 * targetParams['subpixWindowHalfSize'] + 1
+            print("    Corner refinement window: {0}x{0}".format(width), file=dest)
 
 
         

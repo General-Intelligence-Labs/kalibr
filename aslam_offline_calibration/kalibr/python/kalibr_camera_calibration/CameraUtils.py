@@ -129,20 +129,31 @@ def getReprojectionErrorStatistics(all_rerrs):
 def exportReprojectionDiagnostics(calibrator, filename):
     import json
     result = {}
-    for camera in range(len(calibrator.cameras)):
-        _, _, errors = getReprojectionErrors(calibrator, camera)
+    for camera, model in enumerate(calibrator.cameras):
+        measurements, _, errors = getReprojectionErrors(calibrator, camera)
+        projection = model.geometry.projection() if model.model is acvb.EquidistantPinhole else None
+        if projection is not None:
+            center = np.array([projection.cu(), projection.cv()])
+            focal = np.array([projection.fu(), projection.fv()])
+        max_observed_radius = None
         views, all_errors = [], []
-        for view, rows in zip(calibrator.views, errors):
+        for view, points, rows in zip(calibrator.views, measurements, errors):
             if rows is None:
                 continue
-            values = np.asarray([row for row in rows if all(value is not None for value in row)], dtype=float)
+            accepted = [i for i, row in enumerate(rows) if all(value is not None for value in row)]
+            values = np.asarray(rows[accepted], dtype=float)
             if not len(values):
                 continue
+            if projection is not None:
+                radii = np.linalg.norm((np.asarray(points[accepted], dtype=float) - center) / focal, axis=1)
+                radius = float(np.max(radii))
+                max_observed_radius = radius if max_observed_radius is None else max(max_observed_radius, radius)
             norms = np.linalg.norm(values, axis=1)
             all_errors.extend(norms.tolist())
             views.append({'timestamp_s': float(view.timestamp), 'corners': len(values),
                           'rms_px': float(np.sqrt(np.mean(norms**2))), 'max_px': float(np.max(norms))})
         result['cam%d' % camera] = {'views': views, 'corners': len(all_errors),
+                                    'max_observed_radius': max_observed_radius,
                                     'rms_px': float(np.sqrt(np.mean(np.square(all_errors)))) if all_errors else None}
     with open(filename, 'w') as stream:
         json.dump(result, stream, indent=2, allow_nan=False)

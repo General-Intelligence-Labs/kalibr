@@ -265,6 +265,7 @@ def removeCornersFromBatch(batch, camId_cornerIdList_tuples, useBlakeZissermanMe
 class CameraCalibration(object):
     def __init__(self, cameras, baseline_guesses, estimateLandmarks=False, verbose=False, useBlakeZissermanMest=True):
         self.cameras = cameras
+        self.poseOnly = len(cameras) == 1 and cameras[0].fixedIntrinsics and not estimateLandmarks
         self.useBlakeZissermanMest = useBlakeZissermanMest
         #create the incremental estimator
         self.estimator = ic.IncrementalEstimator(CALIBRATION_GROUP_ID)
@@ -282,18 +283,40 @@ class CameraCalibration(object):
             
     def getBaseline(self, i):
         return self.baselines[i]
+
+    def poseFitConverged(self, result):
+        return (np.isfinite(result.JStart) and np.isfinite(result.JFinal)
+                and result.JFinal <= result.JStart + self.optimizerOptions.convergenceDeltaJ
+                and result.numIterations < self.optimizerOptions.maxIterations)
+
+    def removeBatch(self, problem):
+        # The estimator reoptimizes after removal and needs a remaining batch.
+        if self.poseOnly and self.estimator.getNumBatches() == 1:
+            sm.logWarn("The only fixed monocular pose was rejected")
+            raise OptimizationDiverged
+        self.estimator.removeBatch(problem)
+
+    def addBatch(self, problem, force=False):
+        # Each fixed monocular view constrains its own pose and has no shared
+        # calibration variables on which to compute information gain.
+        result = self.estimator.addBatch(problem, force or self.poseOnly)
+        accepted = result.batchAccepted
+        if self.poseOnly and accepted and not self.poseFitConverged(result):
+            self.removeBatch(problem)
+            accepted = False
+        return result, accepted
     
     def addTargetView(self, timestamp, rig_observations, T_tc_guess, force=False):
         #create the problem for this batch and try to add it 
         batch_problem = CalibrationTargetOptimizationProblem.fromTargetViewObservations(self.cameras, self.target, self.baselines, timestamp, T_tc_guess, rig_observations, useBlakeZissermanMest=self.useBlakeZissermanMest)
         batches_before = self.estimator.getNumBatches()
-        self.estimator_return_value = self.estimator.addBatch(batch_problem, force)
+        self.estimator_return_value, success = self.addBatch(batch_problem, force)
         
         if self.estimator_return_value.numIterations >= self.optimizerOptions.maxIterations:
             # addBatch restores the design variables and removes a rejected,
             # non-forced batch. A bad new view must not discard an existing fit.
             # First-view, forced, or retained non-convergent batches still fail.
-            if (not force and not self.estimator_return_value.batchAccepted
+            if (not force and not success
                     and batches_before > 0
                     and self.estimator.getNumBatches() == batches_before):
                 sm.logWarn("Rejected non-convergent view at {0}; retaining the previous estimate".format(timestamp))
@@ -301,7 +324,6 @@ class CameraCalibration(object):
             sm.logError("Did not converge in maxIterations... restarting...")
             raise OptimizationDiverged
         
-        success = self.estimator_return_value.batchAccepted
         if success:
             sm.logDebug("The estimator accepted this batch")
             self.views.append(batch_problem)

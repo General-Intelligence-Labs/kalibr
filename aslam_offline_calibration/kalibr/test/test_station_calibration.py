@@ -87,6 +87,11 @@ class StationCalibration(unittest.TestCase):
             body = 'target_type: aprilgrid\ntagRows: 6\ntagCols: 6\ntagSize: 0.0352\ntagSpacing: 0.3\n'
             path.write_text(body)
             self.assertEqual(kc.CalibrationTargetParameters(str(path)).getTargetParams()['subpixWindowHalfSize'], 2)
+            camera_target = kc.CalibrationTargetParameters(str(path), defaultSubpixWindowHalfSize=5)
+            self.assertEqual(camera_target.getTargetParams()['subpixWindowHalfSize'], 5)
+            path.write_text(body + 'subpixWindowHalfSize: 3\n')
+            explicit = kc.CalibrationTargetParameters(str(path), defaultSubpixWindowHalfSize=5)
+            self.assertEqual(explicit.getTargetParams()['subpixWindowHalfSize'], 3)
             path.write_text(body + 'subpixWindowHalfSize: 5\n')
             self.assertEqual(kc.CalibrationTargetParameters(str(path)).getTargetParams()['subpixWindowHalfSize'], 5)
             for invalid in ['0', '-1', '11', '2.5', 'true']:
@@ -256,15 +261,75 @@ class OutlierReadiness(unittest.TestCase):
         self.assertEqual(calibration.camerasReadyForOutlierFiltering(views, 20), set(range(5)))
 
 
+class FixedMonoPoseTests(unittest.TestCase):
+    def test_rejected_single_pose_restarts_before_native_removal(self):
+        import aslam_backend as aopt
+        from incremental_calibration import CalibrationOptimizationProblem, IncrementalEstimator
+        import kalibr_errorterms as ket
+        import numpy as np
+
+        problem = CalibrationOptimizationProblem()
+        point = aopt.EuclideanPointDv(np.array([1., 2., 3.]))
+        point.setActive(True)
+        problem.addDesignVariable(point, 0)
+        problem.addErrorTerm(ket.EuclideanError(np.zeros(3), np.eye(3), point.toExpression()))
+        fitter = object.__new__(calibration.CameraCalibration)
+        fitter.poseOnly = True
+        fitter.estimator = IncrementalEstimator(0)
+        fitter.optimizerOptions = fitter.estimator.getOptimizerOptions()
+        fitter.optimizerOptions.maxIterations = 0
+
+        with self.assertRaises(calibration.OptimizationDiverged):
+            fitter.addBatch(problem)
+        self.assertEqual(fitter.estimator.getNumBatches(), 1)
+
+    def test_retains_only_converged_pose_batches(self):
+        fitter = object.__new__(calibration.CameraCalibration)
+        fitter.optimizerOptions = SimpleNamespace(convergenceDeltaJ=0.01, maxIterations=50)
+        fitter.poseOnly = True
+        batch = object()
+        forced, removed = [], []
+        result = SimpleNamespace(batchAccepted=True, JStart=1., JFinal=1., numIterations=0)
+
+        def add(problem, force):
+            self.assertIs(problem, batch)
+            forced.append(force)
+            return result
+
+        fitter.estimator = SimpleNamespace(addBatch=add, removeBatch=removed.append, getNumBatches=lambda: 2)
+        self.assertTrue(fitter.addBatch(batch)[1])
+        result.JFinal = float('nan')
+        self.assertFalse(fitter.addBatch(batch)[1])
+        result.JFinal = 1.2
+        self.assertFalse(fitter.addBatch(batch)[1])
+        result.JFinal, result.numIterations = 0.5, 50
+        self.assertFalse(fitter.addBatch(batch)[1])
+        self.assertEqual(removed, [batch] * 3)
+        self.assertEqual(forced, [True] * 4)
+
+        fitter.estimator.getNumBatches = lambda: 1
+        with self.assertRaises(calibration.OptimizationDiverged):
+            fitter.addBatch(batch)
+        self.assertEqual(removed, [batch] * 3)
+
+        fitter.poseOnly = False
+        fitter.addBatch(batch)
+        self.assertFalse(forced[-1])
+
+
 class ReprojectionDiagnostics(unittest.TestCase):
     def test_euclidean_rms_weights_corners_and_preserves_missing_data(self):
+        import aslam_cv_backend as acvb
         import json
         import numpy as np
         from kalibr_camera_calibration.CameraUtils import exportReprojectionDiagnostics
         def error(x, y):
             return SimpleNamespace(getMeasurement=lambda: np.array([x, y]),
                                    getPredictedMeasurement=lambda: np.zeros(2))
-        calibrator = SimpleNamespace(cameras=[None, None], views=[
+        projection = SimpleNamespace(cu=lambda: 1., cv=lambda: 3., fu=lambda: 2., fv=lambda: 3.)
+        equidistant = SimpleNamespace(model=acvb.EquidistantPinhole,
+                                      geometry=SimpleNamespace(projection=lambda: projection))
+        calibrator = SimpleNamespace(cameras=[equidistant, SimpleNamespace(model=object())], views=[
             SimpleNamespace(timestamp=1.25, rerrs={0: [error(3, 4), None]}),
             SimpleNamespace(timestamp=2.5, rerrs={0: [error(0, 0), error(0, 12)]})])
         with tempfile.TemporaryDirectory() as directory:
@@ -275,7 +340,8 @@ class ReprojectionDiagnostics(unittest.TestCase):
         self.assertEqual(result['cam0']['corners'], 3)
         self.assertEqual(result['cam0']['views'][0],
                          dict(timestamp_s=1.25, corners=1, rms_px=5.0, max_px=5.0))
-        self.assertEqual(result['cam1'], dict(views=[], corners=0, rms_px=None))
+        self.assertAlmostEqual(result['cam0']['max_observed_radius'], np.sqrt(9.25))
+        self.assertEqual(result['cam1'], dict(views=[], corners=0, rms_px=None, max_observed_radius=None))
 
 
 if __name__ == '__main__':

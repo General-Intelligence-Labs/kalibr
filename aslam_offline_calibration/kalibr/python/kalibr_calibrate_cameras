@@ -169,7 +169,7 @@ def main():
     #register signal handler
     signal.signal(signal.SIGINT, signal_exit)
 
-    targetConfig = kc.CalibrationTargetParameters(parsed.targetYaml)
+    targetConfig = kc.CalibrationTargetParameters(parsed.targetYaml, defaultSubpixWindowHalfSize=5)
 
     #create camera objects, initialize the intrinsics and extract targets
     cameraList = list()
@@ -406,12 +406,16 @@ def main():
                             new_batch = kcc.removeCornersFromBatch(original_batch, cornerRemovalList_allCams, useBlakeZissermanMest=parsed.doBlakeZisserman)
                             
                             #replace the original batch with the corrected
-                            calibrator.estimator.removeBatch( calibrator.views[batch_id] )
+                            calibrator.removeBatch(original_batch)
                             calibrator.views[batch_id] = new_batch
-                            rval = calibrator.estimator.addBatch( new_batch, False )
+                            if (calibrator.poseOnly and sum(error is not None for error in new_batch.rerrs[0])
+                                    < acv_april.MINIMUM_POSE_CORNERS):
+                                accepted = False
+                            else:
+                                _, accepted = calibrator.addBatch(new_batch)
                             
                             #queue the batch for removal if the corrected batch was rejected
-                            if not rval.batchAccepted:
+                            if not accepted:
                                 sm.logDebug("corrected view rejected! removing from optimization...")
                                 calibrator.views.remove( calibrator.views[batch_id] )
                             sm.logDebug("Removed {0} outlier corners on batch {1}".format(removeCount, batch_id))   
@@ -427,9 +431,11 @@ def main():
             #still truncates numerically null directions. The printed std-devs now
             #cover the weak directions too, so they grow.
             linearSolverOptions.epsSVD = 1e-12
+            if calibrator.poseOnly and not calibrator.views:
+                sm.logError("No monocular board poses converged with the fixed lens")
+                raise kcc.OptimizationDiverged
             rval = calibrator.estimator.reoptimize()
-            if rval.numIterations == 0 or rval.numIterations >= optimizerOptions.maxIterations \
-                    or rval.JFinal > rval.JStart + optimizerOptions.convergenceDeltaJ:
+            if not calibrator.poseFitConverged(rval) or (rval.numIterations == 0 and not calibrator.poseOnly):
                 sm.logError("Final optimization failed (J {0} -> {1} in {2} iterations)... restarting...".format(rval.JStart, rval.JFinal, rval.numIterations))
                 raise kcc.OptimizationDiverged
             print("")
