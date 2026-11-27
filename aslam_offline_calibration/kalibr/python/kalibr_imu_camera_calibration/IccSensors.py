@@ -121,7 +121,7 @@ class IccCamera():
         #options.filterCornerMinReprojError = 0.2
         self.detector = acv.GridDetector(self.camera.geometry, grid, options)        
 
-    def findOrientationPriorCameraToImu(self, imu):
+    def findOrientationPriorCameraToImu(self, imu, initial_extrinsic):
         print("")
         print("Estimating imu-camera rotation prior")
         
@@ -129,7 +129,7 @@ class IccCamera():
         problem = aopt.OptimizationProblem()
 
         # Add the rotation as design variable
-        q_i_c_Dv = aopt.RotationQuaternionDv(  self.T_extrinsic.q() )
+        q_i_c_Dv = aopt.RotationQuaternionDv(initial_extrinsic.q())
         q_i_c_Dv.setActive( True )
         problem.addDesignVariable(q_i_c_Dv)
 
@@ -139,7 +139,7 @@ class IccCamera():
         problem.addDesignVariable(gyroBiasDv)
         
         #initialize a pose spline using the camera poses
-        poseSpline = self.initPoseSplineFromCamera( timeOffsetPadding=0.0 )
+        poseSpline = self.initPoseSplineFromCamera(timeOffsetPadding=0.0, extrinsic=initial_extrinsic)
         
         for im in imu.imuData:
             tk = im.stamp.toSec()
@@ -182,9 +182,9 @@ class IccCamera():
             sm.logFatal("Failed to obtain orientation prior!")
             sys.exit(-1)
 
-        #overwrite the external rotation prior (keep the external translation prior)
+        # Preserve the translation prior while estimating rotation.
         R_i_c = q_i_c_Dv.toRotationMatrix().transpose()
-        self.T_extrinsic = sm.Transformation( sm.rt2Transform( R_i_c, self.T_extrinsic.t() ) )
+        prior = sm.Transformation(sm.rt2Transform(R_i_c, initial_extrinsic.t()))
 
         #estimate gravity in the world coordinate frame as the mean specific force
         a_w = []
@@ -206,6 +206,7 @@ class IccCamera():
         print(R_i_c)
         print("  Gyro bias prior found as: (b_gyro)")
         print(b_gyro)
+        return prior
     
     #return an etimate of gravity in the world coordinate frame as perceived by this camera
     def getEstimatedGravity(self):
@@ -280,8 +281,9 @@ class IccCamera():
         print(self.timeshiftCamToImuPrior)
         
     #initialize a pose spline using camera poses (pose spline = T_wb)
-    def initPoseSplineFromCamera(self, splineOrder=6, poseKnotsPerSecond=100, timeOffsetPadding=0.02):
-        T_c_b = self.T_extrinsic.T()        
+    def initPoseSplineFromCamera(self, splineOrder=6, poseKnotsPerSecond=100,
+                                 timeOffsetPadding=0.02, extrinsic=None):
+        T_c_b = (self.T_extrinsic if extrinsic is None else extrinsic).T()
         pose = bsplines.BSplinePose(splineOrder, sm.RotationVector() )
                 
         # Get the checkerboard times.
@@ -436,6 +438,7 @@ class IccCameraChain():
 
         #create all camera in the chain
         self.camList = []
+        self.referenceCameraIndex = 0
         for camNr in range(0, chainConfig.numCameras()):
             camConfig = chainConfig.getCameraParameters(camNr)
             dataset = initCameraBagDataset(parsed.bagfile[0], camConfig.getRosTopic(), \
@@ -469,10 +472,20 @@ class IccCameraChain():
             print("T= ", self.camList[camNr].T_extrinsic.T())
             print("Baseline: ", np.linalg.norm(self.camList[camNr].T_extrinsic.t()), " [m]")
    
-    #initialize a pose spline for the chain
+    def _referenceFromCameraZero(self):
+        transform = sm.Transformation()
+        for camera in self.camList[1:self.referenceCameraIndex + 1]:
+            transform = camera.T_extrinsic * transform
+        return transform
+
     def initializePoseSplineFromCameraChain(self, splineOrder=6, poseKnotsPerSecond=100, timeOffsetPadding=0.02):
-        #use the main camera for the spline to initialize the poses
-        return self.camList[0].initPoseSplineFromCamera(splineOrder, poseKnotsPerSecond, timeOffsetPadding)
+        primary = self.camList[0]
+        if self.referenceCameraIndex == 0:
+            return primary.initPoseSplineFromCamera(splineOrder, poseKnotsPerSecond, timeOffsetPadding)
+        reference = self.camList[self.referenceCameraIndex]
+        T_reference_imu = self._referenceFromCameraZero() * primary.T_extrinsic
+        return reference.initPoseSplineFromCamera(
+            splineOrder, poseKnotsPerSecond, timeOffsetPadding, extrinsic=T_reference_imu)
 
     #find the timestamp for the first and last image considering all cameras in the chain
     def findCameraTimespan(self):
@@ -493,13 +506,19 @@ class IccCameraChain():
         self.timeStart = tStart
         self.timeStart = tEnd
          
-    #find/set orientation prior between first camera in chain and main IMU (imu0) 
     def findOrientationPriorCameraChainToImu(self, imu):
-        self.camList[0].findOrientationPriorCameraToImu( imu )
+        primary = self.camList[0]
+        if self.referenceCameraIndex == 0:
+            primary.T_extrinsic = primary.findOrientationPriorCameraToImu(imu, primary.T_extrinsic)
+            return
+        reference = self.camList[self.referenceCameraIndex]
+        T_reference_imu = reference.findOrientationPriorCameraToImu(imu, sm.Transformation())
+        # Keep the optimizer's IMU extrinsic in cam0 and preserve all stereo baselines.
+        primary.T_extrinsic = self._referenceFromCameraZero().inverse() * T_reference_imu
 
     #get an initial estimate of gravity in the world coordinate frame 
     def getEstimatedGravity(self):
-        return self.camList[0].getEstimatedGravity()
+        return self.camList[self.referenceCameraIndex].getEstimatedGravity()
 
     #return the baseline transformation from camA to camB
     def getResultBaseline(self, fromCamANr, toCamBNr):

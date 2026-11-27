@@ -70,8 +70,16 @@ class StationCalibration(unittest.TestCase):
                 '--imu', '/tmp/imu.yaml', '--target', '/tmp/target.yaml']
         with patch.object(sys, 'argv', args):
             self.assertEqual(parse().max_reference_gap, 2.)
+            self.assertFalse(parse().reference_camera_fallback)
         with patch.object(sys, 'argv', args + ['--max-reference-gap', '0']):
             self.assertEqual(parse().max_reference_gap, 0.)
+        with patch.object(sys, 'argv', args + ['--reference-camera-fallback']):
+            self.assertTrue(parse().reference_camera_fallback)
+        with patch.object(sys, 'argv', args + ['--max-reference-gap', '0',
+                                              '--reference-camera-fallback']):
+            with self.assertRaises(SystemExit) as error:
+                parse()
+            self.assertEqual(error.exception.code, 2)
 
     def test_target_window_validation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -144,7 +152,8 @@ class SharedClockInitialization(unittest.TestCase):
             cameras.append(camera)
         class Initialized(Exception): pass
         def stop(imu): raise Initialized()
-        calibrator.CameraChain = SimpleNamespace(camList=cameras, findOrientationPriorCameraChainToImu=stop)
+        calibrator.CameraChain = SimpleNamespace(
+            camList=cameras, referenceCameraIndex=0, findOrientationPriorCameraChainToImu=stop)
         with self.assertRaises(Initialized):
             calibrator.buildProblem(sharedCameraClock=True)
         self.assertEqual(correlated, [0])
@@ -160,6 +169,47 @@ class SharedClockInitialization(unittest.TestCase):
         second = list(range(60, 101))
         self.assertEqual(select_interval(first + second, 2, 20,
                          required_tracks=[[65, 75, 90]], imu_range=(0, 100)), (60, 100))
+
+    def test_auxiliary_reference_maps_priors_back_without_changing_camera_baselines(self):
+        import numpy as np
+        import sm
+        from kalibr_imu_camera_calibration.IccSensors import IccCameraChain
+
+        chain = object.__new__(IccCameraChain)
+        cam1_from_cam0 = np.array([[0., -1, 0, .06], [1., 0, 0, .01],
+                                   [0., 0, 1, 0], [0., 0, 0, 1]])
+        cam2_from_cam1 = np.array([[1., 0, 0, 0], [0., 0, -1, .03],
+                                   [0., 1, 0, 0], [0., 0, 0, 1]])
+        cam2_from_imu = np.array([[0., 1, 0, .01], [-1., 0, 0, .004],
+                                  [0., 0, 1, .02], [0., 0, 0, 1]])
+        imu = object()
+        gravity = object()
+        spline = object()
+
+        def estimate(sensor, initial):
+            self.assertIs(sensor, imu)
+            np.testing.assert_allclose(initial.T(), np.eye(4))
+            return sm.Transformation(cam2_from_imu)
+
+        def initialize(*args, extrinsic):
+            np.testing.assert_allclose(extrinsic.T(), cam2_from_imu, atol=1e-12)
+            return spline
+
+        chain.camList = [SimpleNamespace(T_extrinsic=sm.Transformation()),
+                         SimpleNamespace(T_extrinsic=sm.Transformation(cam1_from_cam0)),
+                         SimpleNamespace(T_extrinsic=sm.Transformation(cam2_from_cam1),
+                                         findOrientationPriorCameraToImu=estimate,
+                                         getEstimatedGravity=lambda: gravity,
+                                         initPoseSplineFromCamera=initialize)]
+        chain.referenceCameraIndex = 2
+        chain.findOrientationPriorCameraChainToImu(imu)
+        np.testing.assert_allclose(
+            chain.camList[0].T_extrinsic.T(),
+            np.linalg.inv(cam2_from_cam1 @ cam1_from_cam0) @ cam2_from_imu, atol=1e-12)
+        np.testing.assert_allclose(chain.camList[1].T_extrinsic.T(), cam1_from_cam0, atol=1e-12)
+        np.testing.assert_allclose(chain.camList[2].T_extrinsic.T(), cam2_from_cam1, atol=1e-12)
+        self.assertIs(chain.getEstimatedGravity(), gravity)
+        self.assertIs(chain.initializePoseSplineFromCameraChain(), spline)
 
 
 class ExtractionObservation:

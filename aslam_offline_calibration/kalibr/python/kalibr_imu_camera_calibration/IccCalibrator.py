@@ -102,10 +102,13 @@ class IccCalibrator(object):
         #estimate the timeshift for all cameras to the main imu
         self.noTimeCalibration = noTimeCalibration
         if not noTimeCalibration:
-            for index, cam in enumerate(self.CameraChain.camList):
-                if sharedCameraClock and index:
-                    cam.timeshiftCamToImuPrior = self.CameraChain.camList[0].timeshiftCamToImuPrior
-                else:
+            if sharedCameraClock:
+                reference = self.CameraChain.camList[self.CameraChain.referenceCameraIndex]
+                reference.findTimeshiftCameraImuPrior(self.ImuList[0], verbose)
+                for cam in self.CameraChain.camList:
+                    cam.timeshiftCamToImuPrior = reference.timeshiftCamToImuPrior
+            else:
+                for cam in self.CameraChain.camList:
                     cam.findTimeshiftCameraImuPrior(self.ImuList[0], verbose)
         
         #obtain orientation prior between main imu and camera chain (if no external input provided)
