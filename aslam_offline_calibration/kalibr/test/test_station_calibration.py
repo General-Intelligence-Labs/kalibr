@@ -2,6 +2,7 @@
 import importlib
 import pathlib
 import pickle
+import runpy
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -84,6 +85,23 @@ class StationCalibration(unittest.TestCase):
                 path.write_text(body + 'subpixWindowHalfSize: ' + invalid + '\n')
                 with self.assertRaises(RuntimeError):
                     kc.CalibrationTargetParameters(str(path)).getTargetParams()
+
+    def test_fixed_lens_retry_seeds_but_does_not_reestimate_initial_baseline(self):
+        import numpy as np
+        script = pathlib.Path(__file__).resolve().parents[1] / "python/kalibr_calibrate_cameras"
+        initial_baselines = runpy.run_path(str(script))["initialBaselines"]
+        guess = object()
+        graph = SimpleNamespace(getInitialGuesses=lambda cameras: [guess])
+        matrix = np.eye(4)
+        matrix[0, 3] = 0.063
+        seed = SimpleNamespace(T=lambda: matrix)
+        chain = SimpleNamespace(getExtrinsicsLastCamToHere=lambda index: seed)
+        cameras = [object(), object()]
+        self.assertEqual(initial_baselines(graph, cameras, None), [guess])
+        self.assertEqual(initial_baselines(graph, cameras, chain), [seed])
+        matrix[0, 3] = np.nan
+        with self.assertRaisesRegex(ValueError, "non-finite baseline"):
+            initial_baselines(graph, cameras, chain)
 
     def test_fixed_lenses_cannot_be_reactivated(self):
         camera = object.__new__(calibration.CameraGeometry)

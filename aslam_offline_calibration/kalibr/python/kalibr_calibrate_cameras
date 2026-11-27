@@ -95,6 +95,8 @@ def parseArgs():
     
     groupCalibrator = parser.add_argument_group('Calibrator settings')
     groupCalibrator.add_argument('--fixed-intrinsics', help='Camchain whose lens parameters remain fixed; estimate only rig extrinsics and target poses')
+    groupCalibrator.add_argument('--seed-fixed-baselines', action='store_true',
+                                 help='Initialize stereo transforms from the fixed-intrinsics camchain')
     groupCalibrator.add_argument('--seed', type=int, default=123, help='Seed for reproducible view shuffling')
     groupCalibrator.add_argument('--qr-tol', type=float, default=0.02, dest='qrTol', help='The tolerance on the factors of the QR decomposition (default: %(default)s)')
     groupCalibrator.add_argument('--mi-tol', type=float, default=0.2, dest='miTol', help='The tolerance on the mutual information for adding an image. Higher means fewer images will be added. Use -1 to force all images. (default: %(default)s)')
@@ -126,6 +128,8 @@ def parseArgs():
         sys.exit(2)
     
     #some checks
+    if parsed.seed_fixed_baselines and not parsed.fixed_intrinsics:
+        parser.error("--seed-fixed-baselines requires --fixed-intrinsics")
     if len(parsed.topics) != len(parsed.models):
         sm.logError("Please specify exactly one camera model (--models) for each topic (--topics).")
         sys.exit(2)
@@ -140,6 +144,15 @@ def parseArgs():
         parsed.dontShowReport = True
     
     return parsed
+
+
+def initialBaselines(graph, cameras, seed_chain):
+    if seed_chain is None:
+        return graph.getInitialGuesses(cameras) if len(cameras) > 1 else []
+    baselines = [seed_chain.getExtrinsicsLastCamToHere(i) for i in range(1, len(cameras))]
+    if any(not np.isfinite(baseline.T()).all() for baseline in baselines):
+        raise ValueError("Camera chain contains a non-finite baseline seed")
+    return baselines
 
 
 def main():
@@ -234,10 +247,8 @@ def main():
         try:
             #compute initial guesses for the baselines, intrinsics
             print("initializing initial guesses")
-            if len(cameraList)>1:
-                baseline_guesses = graph.getInitialGuesses(cameraList)
-            else:
-                baseline_guesses=[]
+            baseline_guesses = initialBaselines(
+                graph, cameraList, fixed if parsed.seed_fixed_baselines else None)
                 
             if parsed.verbose and len(cameraList)>1:
                 graph.plotGraph()
