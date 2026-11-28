@@ -1,5 +1,6 @@
 #include <aslam/splines/BSplineExpressions.hpp>
 #include <aslam/splines/BSplinePoseDesignVariable.hpp>
+#include <aslam/Exceptions.hpp>
 
 namespace aslam {
     namespace splines {
@@ -444,7 +445,7 @@ namespace aslam {
         
         Eigen::Matrix4d TransformationTimeOffsetExpressionNode::toTransformationMatrixImplementation()
         {
-        	SM_ASSERT_GE_LT(aslam::Exception, _time.toScalar(), _bufferTmin, _bufferTmax, "Spline Coefficient Buffer Exceeded. Set larger buffer margins!");
+            SM_ASSERT_GE_LT(aslam::TrialOutsideSplineSupport, _time.toScalar(), _bufferTmin, _bufferTmax, "Spline Coefficient Buffer Exceeded. Set larger buffer margins!");
             return _spline->spline().transformation(_time.toScalar());
         }
       
@@ -457,7 +458,7 @@ namespace aslam {
           
             double observationTime = _time.toScalar();
 
-            SM_ASSERT_GE_LT(aslam::Exception, observationTime, _bufferTmin, _bufferTmax, "Spline Coefficient Buffer Exceeded. Set larger buffer margins!");
+            SM_ASSERT_GE_LT(aslam::TrialOutsideSplineSupport, observationTime, _bufferTmin, _bufferTmax, "Spline Coefficient Buffer Exceeded. Set larger buffer margins!");
 
             // the active indices
             Eigen::VectorXi dvidxs = _spline->spline().localVvCoefficientVectorIndices(observationTime);
@@ -500,7 +501,7 @@ namespace aslam {
           
           
             double observationTime = _time.toScalar();
-            SM_ASSERT_GE_LT(aslam::Exception, observationTime, _bufferTmin, _bufferTmax, "Spline Coefficient Buffer Exceeded. Set larger buffer margins!");
+            SM_ASSERT_GE_LT(aslam::TrialOutsideSplineSupport, observationTime, _bufferTmin, _bufferTmax, "Spline Coefficient Buffer Exceeded. Set larger buffer margins!");
 
 
             Eigen::VectorXi dvidxs = _spline->spline().localVvCoefficientVectorIndices(observationTime);

@@ -1,7 +1,9 @@
 #include <aslam/backend/LinearSystemSolver.hpp>
+#include <aslam/Exceptions.hpp>
 #include <boost/thread.hpp>
 #include <aslam/backend/ErrorTerm.hpp>
 #include <boost/ref.hpp>
+#include <exception>
 
 namespace aslam {
   namespace backend {
@@ -22,27 +24,17 @@ namespace aslam {
       }
     }
 
-    struct SafeJobReturnValue {
-      SafeJobReturnValue(const std::exception& e) : _e(e) {}
-
-      std::exception _e;
-    };
-
     struct SafeJob {
       boost::function<void()> _fn;
-      SafeJobReturnValue* _rval;
-      SafeJob() : _rval(NULL) {}
-      SafeJob(boost::function<void()> fn) : _fn(fn), _rval(NULL) {}
-      ~SafeJob() {
-        if (_rval) delete _rval;
-      }
+      std::exception_ptr error;
+      SafeJob() = default;
+      SafeJob(boost::function<void()> fn) : _fn(fn) {}
 
       void operator()() {
         try {
           _fn();
-        } catch (const std::exception& e) {
-          _rval = new SafeJobReturnValue(e);
-          std::cout << "Exception in thread block: " << e.what() << std::endl;
+        } catch (...) {
+          error = std::current_exception();
         }
       }
     };
@@ -68,12 +60,18 @@ namespace aslam {
           threads.create_thread(boost::ref(jobs[i]));
         }
         threads.join_all();
-        // Now go through and look for exceptions.
-        for (size_t i = 0; i < nThreads; ++i) {
-          if (jobs[i]._rval) {
-            throw jobs[i]._rval->_e;
+        // Preserve the exception type and give fatal errors priority when
+        // more than one worker fails on the same trial.
+        std::exception_ptr outsideSplineSupport;
+        for (const auto& worker : jobs) {
+          if (!worker.error) continue;
+          try {
+            std::rethrow_exception(worker.error);
+          } catch (const aslam::TrialOutsideSplineSupport&) {
+            outsideSplineSupport = worker.error;
           }
         }
+        if (outsideSplineSupport) std::rethrow_exception(outsideSplineSupport);
       }
     }
 

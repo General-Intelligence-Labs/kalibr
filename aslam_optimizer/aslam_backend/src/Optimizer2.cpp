@@ -230,12 +230,27 @@ namespace aslam {
                 } else {
                     /// Apply the state update. _A, _b, _dx, and _H are passed in implicitly.
                     timeBackSub.start();
-                    deltaX = applyStateUpdate();
+                    const double trialDeltaX = applyStateUpdate();
                     timeBackSub.stop();
                     // This sets _J
                     timeErr.start();
-                    evaluateError(true);
+                    try {
+                        evaluateError(true);
+                    } catch (const aslam::TrialOutsideSplineSupport& error) {
+                        timeErr.stop();
+                        if (!_trustRegionPolicy->revertOnFailure()) throw;
+                        revertLastStateUpdate();
+                        // A worker may already have changed residuals before the
+                        // trial failed. Restore them at the accepted state.
+                        evaluateError(true);
+                        previousIterationFailed = true;
+                        ++srv.failedIterations;
+                        ++srv.iterations;
+                        std::cout << "Rejected out-of-support spline trial: " << error.what() << std::endl;
+                        continue;
+                    }
                     timeErr.stop();
+                    deltaX = trialDeltaX;
                     deltaJ = _p_J - _J;
                     // This was a regression.
                     if( _trustRegionPolicy->revertOnFailure() )
