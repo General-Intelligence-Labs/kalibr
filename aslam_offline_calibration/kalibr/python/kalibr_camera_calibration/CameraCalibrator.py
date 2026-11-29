@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 import pylab as pl
 import math
+import pickle
 import gc
 import sys
 
@@ -34,6 +35,46 @@ def camerasReadyForOutlierFiltering(views, minimumViews):
     counts = Counter(camera for view in views for camera, errors in view.rerrs.items()
                      if any(error is not None for error in errors))
     return {camera for camera, count in counts.items() if count >= minimumViews}
+
+
+def frontFacingObservations(cameras, baselines, T_tc_guess, observations, timestamp):
+    """Admit pinhole rays once, using a pose supported by well-front observations."""
+    transforms = [np.linalg.inv(T_tc_guess.T())]
+    for baseline in baselines:
+        transforms.append(baseline.T() @ transforms[-1])
+    anchors, views = [], []
+    for camera, observation in observations:
+        transform = transforms[camera]
+        xyz = np.asarray(observation.getCornersTargetFrame()) @ transform[:3, :3].T + transform[:3, 3]
+        indices = np.asarray(observation.getCornersIdx(), dtype=int)
+        projection = cameras[camera].geometry.projection()
+        pixels = observation.getCornersImageFrame()
+        for point, pixel in zip(xyz, pixels):
+            if point[2] > .06 * np.linalg.norm(point):
+                predicted = np.asarray(projection.euclideanToKeypoint(point)).reshape(2)
+                anchors.extend(predicted - pixel)
+        views.append((camera, observation, indices, xyz[:, 2] > 0))
+    if len(anchors) < 24 or not np.isfinite(anchors).all():
+        return observations
+    anchors = np.asarray(anchors)
+    spread = 1.4826 * np.median(np.abs(anchors - np.median(anchors)))
+    if spread >= 5 or np.median(np.abs(anchors)) >= 6:
+        return observations
+
+    kept = []
+    for camera, observation, indices, mask in views:
+        removed = indices[~mask]
+        if removed.size:
+            sm.logInfo("Front-facing admission at {} cam{}: {} behind-camera corners"
+                       .format(timestamp, camera, removed.size))
+        if mask.sum() < acv_april.MINIMUM_POSE_CORNERS:
+            continue
+        if removed.size:
+            observation = pickle.loads(pickle.dumps(observation))
+            for index in removed:
+                observation.removeImagePoint(int(index))
+        kept.append((camera, observation))
+    return kept
 
 
 class CameraGeometry(object):

@@ -295,6 +295,9 @@ def main():
             print("starting calibration...")
             numViews = len(timestamps)
             progress = sm.Progress2(numViews); progress.sample()
+            # A seeded, fixed-lens retry can trust a pose from supported rays.
+            filter_front_facing = parsed.seed_fixed_baselines and all(
+                model.startswith('pinhole-') for model in parsed.models)
             for view_id, timestamp in enumerate(timestamps):
                 
                 #add new batch problem
@@ -303,8 +306,13 @@ def main():
                 for bidx, baseline in enumerate(calibrator.baselines):
                     est_baselines.append( sm.Transformation(baseline.T()) )
                 T_tc_guess = graph.getTargetPoseGuess(timestamp, cameraList, est_baselines)
-                               
-                success = calibrator.addTargetView(timestamp, obs_tuple, T_tc_guess)
+
+                fit_observations = obs_tuple
+                if filter_front_facing:
+                    fit_observations = kcc.frontFacingObservations(
+                        cameraList, calibrator.baselines, T_tc_guess, obs_tuple, timestamp)
+                success = bool(fit_observations) and calibrator.addTargetView(
+                    timestamp, fit_observations, T_tc_guess)
                 
                 #display process
                 if (verbose or (view_id % 25) == 0) and calibrator.estimator.getNumBatches()>0 and view_id>1:
