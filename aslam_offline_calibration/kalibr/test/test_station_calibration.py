@@ -261,6 +261,65 @@ class OutlierReadiness(unittest.TestCase):
         self.assertEqual(calibration.camerasReadyForOutlierFiltering(views, 20), set(range(5)))
 
 
+class FrontFacingAdmission(unittest.TestCase):
+    def setUp(self):
+        self.camera = kc.AslamCamera('pinhole', [120, 120, 160, 120],
+                                     'radtan', [0, 0, 0, 0], [320, 240])
+        self.grid = april.GridCalibrationTargetAprilgrid(3, 3, .0352, .3)
+
+    def observation(self, depth, indices, pixel_bias=0):
+        import aslam_cv as acv
+        import numpy as np
+
+        observation = acv.GridCalibrationTargetObservation(self.grid)
+        for index in indices:
+            observation.updateImagePoint(index, np.zeros(2))
+        geometry = self.camera.geometry.projection()
+        rotation = np.array([[0., 0, 1], [0., 1, 0], [-1., 0, 0]])
+        positions = observation.getCornersTargetFrame() @ rotation.T + [0, -.05, depth]
+        ids = [int(index) for index in observation.getCornersIdx()]
+        for index, point in zip(ids, positions):
+            if point[2] > 0:
+                pixel = geometry.euclideanToKeypoint(point) + pixel_bias
+                observation.updateImagePoint(index, pixel)
+        front = [index for index, point in zip(ids, positions) if point[2] > 0]
+        target_to_camera = np.eye(4)
+        target_to_camera[:3, :3] = rotation
+        target_to_camera[:3, 3] = [0, -.05, depth]
+        return observation, front, target_to_camera
+
+    def test_admits_positive_depth_without_mutating_the_shared_observations(self):
+        import numpy as np
+        import sm
+
+        master, _, target_to_camera = self.observation(.20, range(36))
+        view, front, _ = self.observation(.06, range(36))
+        sparse, _, _ = self.observation(.06, front[:5])
+        transform = np.eye(4)
+        transform[2, 3] = -.14
+        observations = [(0, master), (1, view), (2, sparse)]
+        admitted = calibration.frontFacingObservations(
+            [self.camera] * 3, [sm.Transformation(transform), sm.Transformation()],
+            sm.Transformation(np.linalg.inv(target_to_camera)), observations, 1.0)
+        self.assertGreaterEqual(len(front), april.MINIMUM_POSE_CORNERS)
+        self.assertLess(len(front), 36)
+        self.assertEqual([camera for camera, _ in admitted], [0, 1])
+        self.assertIs(admitted[0][1], master)
+        self.assertEqual(list(admitted[1][1].getCornersIdx()), front)
+        self.assertEqual(list(view.getCornersIdx()), list(range(36)))
+
+    def test_untrusted_pose_keeps_the_observations(self):
+        import numpy as np
+        import sm
+
+        view, front, target_to_camera = self.observation(.06, range(36), pixel_bias=8)
+        self.assertLess(len(front), 36)
+        observations = [(0, view)]
+        self.assertIs(calibration.frontFacingObservations(
+            [self.camera], [], sm.Transformation(np.linalg.inv(target_to_camera)),
+            observations, 1.0), observations)
+
+
 class FixedMonoPoseTests(unittest.TestCase):
     def test_rejected_single_pose_restarts_before_native_removal(self):
         import aslam_backend as aopt
