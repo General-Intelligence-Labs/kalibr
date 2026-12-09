@@ -376,6 +376,37 @@ class FixedMonoPoseTests(unittest.TestCase):
         self.assertFalse(forced[-1])
 
 
+class ObservedReprojectionErrors(unittest.TestCase):
+    def test_matches_the_legacy_outlier_statistics_bit_for_bit(self):
+        import numpy as np
+        from kalibr_camera_calibration import CameraUtils as utils
+        random = np.random.RandomState(7)
+        def error():
+            measured = random.uniform(0, 1000, 2)
+            predicted = measured + random.normal(0, .5, 2)
+            return SimpleNamespace(getMeasurement=lambda: measured,
+                                   getPredictedMeasurement=lambda: predicted)
+        views = [SimpleNamespace(rerrs={0: [error() if random.rand() < .8 else None for _ in range(144)]})
+                 for _ in range(150)]
+        views[3].rerrs = {}
+        views[4].rerrs[0] = [None] * 144
+        views[5].rerrs[0] = [error() for _ in range(144)]
+        calibrator = SimpleNamespace(views=views)
+
+        observed, std = utils.getObservedReprojectionErrors(calibrator, 0)
+        _, _, legacy = utils.getReprojectionErrors(calibrator, 0)
+        self.assertEqual(std.tobytes(), utils.getReprojectionErrorStatistics(legacy)[1].tobytes())
+        self.assertEqual(len(observed), len(legacy))
+        for view, errors in zip(observed, legacy):
+            if errors is None:
+                self.assertIsNone(view)
+                continue
+            corners = [pidx for pidx, row in enumerate(errors) if row[0] is not None]
+            self.assertEqual(view[0], corners)
+            self.assertEqual(view[1].tobytes(),
+                             np.array(errors[corners], dtype=float).reshape(-1, 2).tobytes())
+
+
 class ReprojectionDiagnostics(unittest.TestCase):
     def test_euclidean_rms_weights_corners_and_preserves_missing_data(self):
         import aslam_cv_backend as acvb

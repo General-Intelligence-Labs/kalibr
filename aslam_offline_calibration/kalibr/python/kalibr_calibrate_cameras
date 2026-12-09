@@ -364,6 +364,9 @@ def main():
                     #now check all the specified batches
                     batches_to_check.sort()
                     batches_to_check.reverse()
+                    #the statistics depend only on the estimator state, which
+                    #changes only when a batch is replaced below
+                    camera_errors = dict()
                     for batch_id in batches_to_check:
                         
                         #check all cameras in this batch
@@ -374,24 +377,24 @@ def main():
                                 continue
                             
                             #calculate the reprojection errors statistics
-                            corners, reprojs, rerrs = kcc.getReprojectionErrors(calibrator, cidx)        
-                            me, se = kcc.getReprojectionErrorStatistics(rerrs)
+                            if cidx not in camera_errors:
+                                camera_errors[cidx] = kcc.getObservedReprojectionErrors(calibrator, cidx)
+                            view_errors, se = camera_errors[cidx]
                             se_threshold = 4.0*se #TODO: find good value 
 
                             #select corners to remove
-                            cornerRemovalList=list()
-                            for pidx, reproj in enumerate(rerrs[batch_id]):
-                                if (not np.all(reproj==np.array([None,None]))) and (abs(reproj[0]) > se_threshold[0] or abs(reproj[1]) > se_threshold[1]):
-                                    cornerRemovalList.append(pidx)
-                                    
-                                    #display the corners info
-                                    if parsed.verbose or parsed.doPlotOutliers:
-                                        sm.logInfo( "Outlier detected on view {4} with idx {5} (rerr=({0}, {1}) > ({2},{3}) )".format(reproj[0], reproj[1], se_threshold[0], se_threshold[1], view_id, pidx))
-                                        sm.logInfo( "Predicted: {0}".format(calibrator.views[batch_id].rerrs[cidx][pidx].getPredictedMeasurement()) )
-                                        sm.logInfo( "Measured: {0}".format(calibrator.views[batch_id].rerrs[cidx][pidx].getMeasurement()) )
+                            corners, rerrs = view_errors[batch_id]
+                            outliers = np.flatnonzero((np.abs(rerrs) > se_threshold).any(axis=1))
+                            cornerRemovalList = [corners[i] for i in outliers]
+                            for reproj, pidx in zip(rerrs[outliers], cornerRemovalList):
+                                #display the corners info
+                                if parsed.verbose or parsed.doPlotOutliers:
+                                    sm.logInfo( "Outlier detected on view {4} with idx {5} (rerr=({0}, {1}) > ({2},{3}) )".format(reproj[0], reproj[1], se_threshold[0], se_threshold[1], view_id, pidx))
+                                    sm.logInfo( "Predicted: {0}".format(calibrator.views[batch_id].rerrs[cidx][pidx].getPredictedMeasurement()) )
+                                    sm.logInfo( "Measured: {0}".format(calibrator.views[batch_id].rerrs[cidx][pidx].getMeasurement()) )
 
-                                    #store the outlier corners for plotting
-                                    removedOutlierCorners.append( (cidx, calibrator.views[batch_id].rerrs[cidx][pidx].getMeasurement()) )
+                                #store the outlier corners for plotting
+                                removedOutlierCorners.append( (cidx, calibrator.views[batch_id].rerrs[cidx][pidx].getMeasurement()) )
                             
                             #queue corners on this cam for removal
                             cornerRemovalList_allCams.append( (cidx, cornerRemovalList) )
@@ -402,6 +405,7 @@ def main():
                                     if cam_id==cidx:
                                         gridobs = obs
                                 fig=pl.figure(view_id*100+batch_id+cidx)                                
+                                reprojs = kcc.getReprojectionErrors(calibrator, cidx)[1]
                                 kcc.plotCornersAndReprojection(gridobs, reprojs[batch_id], cornerlist=cornerRemovalList, 
                                                                fno=fig.number, clearFigure=True, plotImage=True,
                                                                title="Removing outliers in view {0} on cam {0}".format(view_id, cidx))
@@ -410,6 +414,7 @@ def main():
                         #remove the corners (if there are corners to be removed)
                         removeCount = sum([len(removelist) for cidx, removelist in cornerRemovalList_allCams])
                         if removeCount>0:
+                            camera_errors.clear()
                             original_batch = calibrator.views[batch_id]
                             new_batch = kcc.removeCornersFromBatch(original_batch, cornerRemovalList_allCams, useBlakeZissermanMest=parsed.doBlakeZisserman)
                             
