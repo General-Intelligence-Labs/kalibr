@@ -194,6 +194,31 @@ def getReprojectionErrors(cself, cam_id):
     return all_corners, all_reprojections, all_reprojection_errs
   
 
+def getObservedReprojectionErrors(cself, cam_id):
+    """getReprojectionErrors and its getReprojectionErrorStatistics std without
+    per-corner numpy work.
+
+    Per view: None if cam_id does not see the target, else the indices of the
+    observed corners and their (n, 2) errors. The std matches the legacy one
+    bit for bit, so outlier thresholds are unchanged.
+    """
+    views, observed_errors = [], []
+    for view in cself.views:
+        terms = view.rerrs.get(cam_id)
+        if terms is None:
+            views.append(None)
+            continue
+        corners = [pidx for pidx, term in enumerate(terms) if term is not None]
+        measured = np.array([terms[pidx].getMeasurement() for pidx in corners]).reshape(-1, 2)
+        predicted = np.array([terms[pidx].getPredictedMeasurement() for pidx in corners]).reshape(-1, 2)
+        errors = measured - predicted
+        views.append((corners, errors))
+        observed_errors.append(errors)
+    if not observed_errors:
+        raise RuntimeError("cam%d has no observed corners" % cam_id)
+    return views, np.std(np.concatenate(observed_errors), 0, dtype=np.float64)
+
+
 #get statistics for one cam over all points
 def getAllPointStatistics(cself, cam_id):
     gc.disable() #gc slows down appends... disable it temporarily
