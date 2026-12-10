@@ -377,24 +377,23 @@ class FixedMonoPoseTests(unittest.TestCase):
 
 
 class ObservedReprojectionErrors(unittest.TestCase):
-    def test_matches_the_legacy_outlier_statistics_bit_for_bit(self):
+    def setUp(self):
         import numpy as np
-        from kalibr_camera_calibration import CameraUtils as utils
-        random = np.random.RandomState(7)
+        self.random = np.random.RandomState(7)
+
+    def corners(self, noise, observed=.8):
         def error():
-            measured = random.uniform(0, 1000, 2)
-            predicted = measured + random.normal(0, .5, 2)
+            measured = self.random.uniform(0, 1000, 2)
+            predicted = measured + self.random.normal(0, noise, 2)
             return SimpleNamespace(getMeasurement=lambda: measured,
                                    getPredictedMeasurement=lambda: predicted)
-        views = [SimpleNamespace(rerrs={0: [error() if random.rand() < .8 else None for _ in range(144)]})
-                 for _ in range(150)]
-        views[3].rerrs = {}
-        views[4].rerrs[0] = [None] * 144
-        views[5].rerrs[0] = [error() for _ in range(144)]
-        calibrator = SimpleNamespace(views=views)
+        return [error() if self.random.rand() < observed else None for _ in range(144)]
 
-        observed, std = utils.getObservedReprojectionErrors(calibrator, 0)
-        _, _, legacy = utils.getReprojectionErrors(calibrator, 0)
+    def assertMatchesLegacy(self, calibrator, cam_id):
+        import numpy as np
+        from kalibr_camera_calibration import CameraUtils as utils
+        observed, std = utils.getObservedReprojectionErrors(calibrator, cam_id)
+        _, _, legacy = utils.getReprojectionErrors(calibrator, cam_id)
         self.assertEqual(std.tobytes(), utils.getReprojectionErrorStatistics(legacy)[1].tobytes())
         self.assertEqual(len(observed), len(legacy))
         for view, errors in zip(observed, legacy):
@@ -405,6 +404,37 @@ class ObservedReprojectionErrors(unittest.TestCase):
             self.assertEqual(view[0], corners)
             self.assertEqual(view[1].tobytes(),
                              np.array(errors[corners], dtype=float).reshape(-1, 2).tobytes())
+        return std
+
+    def test_matches_the_legacy_outlier_statistics_bit_for_bit_per_camera(self):
+        views = [SimpleNamespace(rerrs={0: self.corners(.5), 1: self.corners(2., .6)})
+                 for _ in range(150)]
+        views[3].rerrs = {}
+        views[4].rerrs[0] = [None] * 144
+        views[5].rerrs[0] = self.corners(.5, observed=1)
+        views[6].rerrs = {0: self.corners(.5)}
+        views[7].rerrs = {1: self.corners(2.)}
+        views[8].rerrs[1] = [None] * 144
+        calibrator = SimpleNamespace(views=views)
+        stds = [self.assertMatchesLegacy(calibrator, cam_id) for cam_id in (0, 1)]
+        self.assertNotEqual(stds[0].tobytes(), stds[1].tobytes())
+
+    def test_camera_without_observed_corners(self):
+        import warnings
+        import numpy as np
+        from kalibr_camera_calibration import CameraUtils as utils
+        calibrator = SimpleNamespace(views=[SimpleNamespace(rerrs={0: [None] * 144}),
+                                            SimpleNamespace(rerrs={})])
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            observed, std = utils.getObservedReprojectionErrors(calibrator, 0)
+            _, legacy = utils.getReprojectionErrorStatistics(utils.getReprojectionErrors(calibrator, 0)[2])
+        self.assertTrue(np.isnan(std).all() and np.isnan(legacy).all())
+        self.assertEqual(observed[0][0], [])
+        self.assertEqual(observed[0][1].shape, (0, 2))
+        self.assertIsNone(observed[1])
+        with self.assertRaisesRegex(RuntimeError, 'cam1 has no observed corners'):
+            utils.getObservedReprojectionErrors(calibrator, 1)
 
 
 class ReprojectionDiagnostics(unittest.TestCase):

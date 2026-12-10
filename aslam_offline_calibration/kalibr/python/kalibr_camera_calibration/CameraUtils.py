@@ -214,6 +214,8 @@ def getObservedReprojectionErrors(cself, cam_id):
         errors = measured - predicted
         views.append((corners, errors))
         observed_errors.append(errors)
+    if not observed_errors:
+        raise RuntimeError("cam%d has no observed corners" % cam_id)
     return views, np.std(np.concatenate(observed_errors), 0, dtype=np.float64)
 
 
