@@ -97,6 +97,8 @@ def parseArgs():
     groupCalibrator.add_argument('--fixed-intrinsics', help='Camchain whose lens parameters remain fixed; estimate only rig extrinsics and target poses')
     groupCalibrator.add_argument('--seed-fixed-baselines', action='store_true',
                                  help='Initialize stereo transforms from the fixed-intrinsics camchain')
+    groupCalibrator.add_argument('--start-with-overlap', action='store_true',
+                                 help='Start a seeded stereo fit with shared corners')
     groupCalibrator.add_argument('--seed', type=int, default=123, help='Seed for reproducible view shuffling')
     groupCalibrator.add_argument('--qr-tol', type=float, default=0.02, dest='qrTol', help='The tolerance on the factors of the QR decomposition (default: %(default)s)')
     groupCalibrator.add_argument('--mi-tol', type=float, default=0.2, dest='miTol', help='The tolerance on the mutual information for adding an image. Higher means fewer images will be added. Use -1 to force all images. (default: %(default)s)')
@@ -290,6 +292,9 @@ def main():
             timestamps = obsdb.getAllViewTimestamps()
             if not parsed.noShuffle:
                 random.shuffle(timestamps)
+            if (parsed.start_with_overlap and parsed.seed_fixed_baselines
+                    and len(cameraList) == 2):
+                obsdb.startWithOverlap(timestamps)
 
             #process all target views
             print("starting calibration...")

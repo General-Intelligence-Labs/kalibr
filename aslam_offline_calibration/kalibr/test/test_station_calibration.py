@@ -15,6 +15,23 @@ calibration = importlib.import_module('kalibr_camera_calibration.CameraCalibrato
 
 
 class StationCalibration(unittest.TestCase):
+    def test_stereo_starts_with_shared_corners(self):
+        from kalibr_camera_calibration.ObsDb import ObservationDatabase
+        db = ObservationDatabase()
+        for stamp, corners in enumerate([
+                [range(90)], [range(40), range(40, 80)],
+                [range(10), range(4, 10)], [range(20), range(6, 20)]], 1):
+            db.targetViews[stamp] = {
+                cam: {'observed_corners': set(ids)}
+                for cam, ids in enumerate(corners)
+            }
+        stamps = [1, 3, 2, 4]
+        db.startWithOverlap(stamps)
+        self.assertEqual(stamps, [4, 1, 3, 2])
+        stamps = [1, 2]
+        db.startWithOverlap(stamps)
+        self.assertEqual(stamps, [1, 2])
+
     def test_observation_rejected_when_refinement_removes_pose_correspondences(self):
         import cv2
         import numpy as np
