@@ -218,13 +218,7 @@ def main():
             for obs in observations:
                 obsdb.addObservation(cam_id, obs)
 
-            #initialize the intrinsics
-            if not cam.initGeometryFromObservations(observations):
-                raise RuntimeError("Could not initialize the intrinsics for camera with topic: {0}. Try to use --verbose and check whether the calibration target extraction is successful.".format(topic))
-            
-            print("\tProjection initialized to: %s" % cam.geometry.projection().getParameters().flatten())
-            print("\tDistortion initialized to: %s" % cam.geometry.projection().distortion().getParameters().flatten())
-            
+            cam.initialize(observations)
             cameraList.append(cam)
         else:
             raise RuntimeError( "Unknown camera model: {0}. Try {1}.".format(modelName, list(cameraModels.keys())) )
@@ -294,7 +288,9 @@ def main():
                 random.shuffle(timestamps)
             if (parsed.start_with_overlap and parsed.seed_fixed_baselines
                     and len(cameraList) == 2):
-                obsdb.startWithOverlap(timestamps)
+                obsdb.startWithOverlap(timestamps, lambda t:
+                    graph.getTargetPoseGuess(
+                        t, cameraList, baseline_guesses) is not None)
 
             #process all target views
             print("starting calibration...")
@@ -305,20 +301,8 @@ def main():
                 model.startswith('pinhole-') for model in parsed.models)
             for view_id, timestamp in enumerate(timestamps):
                 
-                #add new batch problem
-                obs_tuple = obsdb.getAllObsAtTimestamp(timestamp)    
-                est_baselines = list()
-                for bidx, baseline in enumerate(calibrator.baselines):
-                    est_baselines.append( sm.Transformation(baseline.T()) )
-                T_tc_guess = graph.getTargetPoseGuess(timestamp, cameraList, est_baselines)
-
-                fit_observations = obs_tuple
-                if filter_front_facing:
-                    fit_observations = kcc.frontFacingObservations(
-                        cameraList, calibrator.baselines, T_tc_guess, obs_tuple, timestamp)
-                success = bool(fit_observations) and calibrator.addTargetView(
-                    timestamp, fit_observations, T_tc_guess)
-                
+                success = calibrator.addGraphView(
+                    graph, timestamp, filter_front_facing)
                 #display process
                 if (verbose or (view_id % 25) == 0) and calibrator.estimator.getNumBatches()>0 and view_id>1:
                     print("")
@@ -442,30 +426,8 @@ def main():
                         if len(batches_to_check)>1:
                             progress_filter.sample()
                             
-            #final pass over every accepted view with a near-zero SVD cutoff. The
-            #incremental estimator never updates directions below its truncation
-            #tolerance (1e-6 above), so a weak early view can set them wrongly for
-            #good and make the result depend on the shuffled view order. 1e-12
-            #still truncates numerically null directions. The printed std-devs now
-            #cover the weak directions too, so they grow.
-            linearSolverOptions.epsSVD = 1e-12
-            if calibrator.poseOnly and not calibrator.views:
-                sm.logError("No monocular board poses converged with the fixed lens")
-                raise kcc.OptimizationDiverged
-            rval = calibrator.estimator.reoptimize()
-            if not calibrator.poseFitConverged(rval) or (rval.numIterations == 0 and not calibrator.poseOnly):
-                sm.logError("Final optimization failed (J {0} -> {1} in {2} iterations)... restarting...".format(rval.JStart, rval.JFinal, rval.numIterations))
-                raise kcc.OptimizationDiverged
-            print("")
-            print("Final optimization: J {0:.1f} -> {1:.1f} in {2} iterations, {3:.1f} s (calibration rank {4}, deficiency {5})".format(rval.JStart, rval.JFinal, rval.numIterations, rval.elapsedTime, rval.rankTheta, rval.rankThetaDeficiency))
-
-            #final output
-            print("")
-            print("")
-            print("..................................................................")
-            print("")
-            print("Calibration complete.")
-            print("")
+            calibrator.finalize()
+            print("\n\n" + "." * 66 + "\n\nCalibration complete.\n")
             if parsed.removeOutliers:
                 sm.logWarn("Removed {0} outlier corners.".format(len(removedOutlierCorners)) )             
             print("")
@@ -524,13 +486,7 @@ def main():
                 #reinitialize the intrinsics
                 for cam_id, cam in enumerate(cameraList):
                     print("Reinitialize the intrinsics for camera {0}".format(cam_id))
-                    observations = obsdb.getAllObsCam(cam_id)
-                    if not cam.initGeometryFromObservations(observations):
-                        raise RuntimeError("Could not re-initialize the intrinsics for camera with topic: {0}".format(topic))
-                    
-                    print("\tProjection initialized to: %s" % cam.geometry.projection().getParameters().flatten())
-                    print("\tDistortion initialized to: %s" % cam.geometry.projection().distortion().getParameters().flatten())
-                
+                    cam.initialize(obsdb.getAllObsCam(cam_id))
         else:
             break #normal exit
 

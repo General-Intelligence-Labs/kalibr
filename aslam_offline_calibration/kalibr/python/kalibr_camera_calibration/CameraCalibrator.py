@@ -103,29 +103,56 @@ class CameraGeometry(object):
         self.dv.distortionDesignVariable().setActive(distortionActive)
         self.dv.shutterDesignVariable().setActive(shutterActice)
 
-    def initGeometryFromObservations(self, observations):
+    def targetPose(self, observation):
+        success, pose = self.geometry.estimateTransformation(observation)
+        if success and np.isfinite(pose.T()).all():
+            return pose
+
+        # A failed PnP may return a perfectly finite identity transform.
+        # Projecting the planar target with it would divide by zero.
+        reason = "non-finite pose" if success else "pose estimation failed"
+        sm.logWarn("{} at {:.9f}: {}".format(
+            self.dataset.topic, observation.time().toSec(), reason))
+        return None
+
+    def checkIntrinsics(self):
+        projection = self.geometry.projection()
+        if not (np.isfinite(projection.getParameters()).all() and
+                np.isfinite(projection.distortion().getParameters()).all()):
+            raise RuntimeError(
+                "Non-finite intrinsics for " + self.dataset.topic)
+
+    def initialize(self, observations):
+        if not self.initGeometryFromObservations(observations):
+            raise RuntimeError(
+                "Could not initialize intrinsics for " + self.dataset.topic)
         if self.fixedIntrinsics:
-            self.isGeometryInitialized = bool(observations)
-            return self.isGeometryInitialized
-        #obtain focal length guess
-        success = self.geometry.initializeIntrinsics(observations)
-        if not success:
-            sm.logError("initialization of focal length for cam with topic {0} failed  ".format(self.dataset.topic))
-        
-        #in case of an omni model, first optimize over intrinsics only
-        #(--> catch most of the distortion with the projection model)
-        if self.model == acvb.DistortedOmni:
-            success = kcc.calibrateIntrinsics(self, observations, distortionActive=False)
-            if not success:
-                sm.logError("initialization of intrinsics for cam with topic {0} failed  ".format(self.dataset.topic))
-        
-        #optimize for intrinsics & distortion    
-        success = kcc.calibrateIntrinsics(self, observations)
-        if not success:
-            sm.logError("initialization of intrinsics for cam with topic {0} failed  ".format(self.dataset.topic))
-        
-        self.isGeometryInitialized = success        
-        return success
+            self.checkIntrinsics()
+        projection = self.geometry.projection()
+        print("\tProjection initialized to:",
+              projection.getParameters().flatten())
+        print("\tDistortion initialized to:",
+              projection.distortion().getParameters().flatten())
+
+    def initGeometryFromObservations(self, observations):
+        self.isGeometryInitialized = False
+        if not observations:
+            return False
+        if not self.fixedIntrinsics:
+            if not self.geometry.initializeIntrinsics(observations):
+                sm.logError("Focal initialization failed for " +
+                            self.dataset.topic)
+                return False
+            self.checkIntrinsics()
+            # Omni cameras fit the projection before fitting distortion.
+            if self.model == acvb.DistortedOmni:
+                if not kcc.calibrateIntrinsics(
+                        self, observations, distortionActive=False):
+                    return False
+            if not kcc.calibrateIntrinsics(self, observations):
+                return False
+        self.isGeometryInitialized = True
+        return True
 
 class TargetDetector(object):
     def __init__(self, targetConfig, cameraGeometry, showCorners=False, showReproj=False, showOneStep=False):
@@ -324,6 +351,42 @@ class CameraCalibration(object):
             
     def getBaseline(self, i):
         return self.baselines[i]
+
+    def addGraphView(self, graph, timestamp, filter_front_facing):
+        baselines = [sm.Transformation(b.T()) for b in self.baselines]
+        pose = graph.getTargetPoseGuess(timestamp, self.cameras, baselines)
+        if pose is None:
+            return False
+        observations = graph.obs_db.getAllObsAtTimestamp(timestamp)
+        if filter_front_facing:
+            observations = frontFacingObservations(
+                self.cameras, self.baselines, pose, observations, timestamp)
+        return bool(observations) and self.addTargetView(
+            timestamp, observations, pose)
+
+    def finalize(self):
+        # Resolve weak directions truncated by the incremental estimator.
+        # Keep its original final cutoff for numerically null directions.
+        self.linearSolverOptions.epsSVD = 1e-12
+        if not self.views:
+            if self.poseOnly:
+                sm.logError("No monocular board poses converged "
+                            "with the fixed lens")
+                raise OptimizationDiverged
+            raise RuntimeError("No usable target poses for camera calibration")
+        result = self.estimator.reoptimize()
+        if (not self.poseFitConverged(result) or
+                (result.numIterations == 0 and not self.poseOnly)):
+            sm.logError("Final optimization failed (J {} -> {} in {} "
+                        "iterations)... restarting...".format(
+                            result.JStart, result.JFinal,
+                            result.numIterations))
+            raise OptimizationDiverged
+        kcc.checkCalibration(self.cameras, self.baselines)
+        print("\nFinal optimization: J {0.JStart:.1f} -> {0.JFinal:.1f} in "
+              "{0.numIterations} iterations, {0.elapsedTime:.1f} s "
+              "(calibration rank {0.rankTheta}, deficiency "
+              "{0.rankThetaDeficiency})".format(result))
 
     def poseFitConverged(self, result):
         return (np.isfinite(result.JStart) and np.isfinite(result.JFinal)

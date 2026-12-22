@@ -12,31 +12,49 @@ def addPoseDesignVariable(problem, T0=sm.Transformation()):
     problem.addDesignVariable(t_Dv)
     return aopt.TransformationBasicDv( q_Dv.toExpression(), t_Dv.toExpression() )
 
-def stereoCalibrate(camL_geometry, camH_geometry, obslist, distortionActive=False, baseline=None):
-    #####################################################
-    ## find initial guess as median of  all pnp solutions
-    #####################################################
-    if baseline is None:
-        r=[]; t=[]
-        for obsL, obsH in obslist:
-            #if we have observations for both camss
-            if obsL is not None and obsH is not None:
-                success, T_L = camL_geometry.geometry.estimateTransformation(obsL)
-                success, T_H = camH_geometry.geometry.estimateTransformation(obsH)
-                
-                baseline = T_H.inverse()*T_L
-                t.append(baseline.t())
-                rv=sm.RotationVector()
-                r.append(rv.rotationMatrixToParameters( baseline.C() ))
-        
-        r_median = np.median(np.asmatrix(r), axis=0).flatten().T
-        R_median = rv.parametersToRotationMatrix(r_median)
-        t_median = np.median(np.asmatrix(t), axis=0).flatten().T
-        
-        baseline_HL = sm.Transformation( sm.rt2Transform(R_median, t_median) )
-    else:
-        baseline_HL = baseline
-    
+def checkCalibration(cameras, baselines):
+    for camera in cameras:
+        camera.checkIntrinsics()
+    for index, baseline in enumerate(baselines):
+        if not np.isfinite(baseline.T()).all():
+            raise RuntimeError("Non-finite baseline at cam{}".format(index))
+
+
+def initialBaseline(poses):
+    rotations, translations = [], []
+    rv = sm.RotationVector()
+    for _, left, right in poses:
+        if left is None or right is None:
+            continue
+        relative = right.inverse() * left
+        translations.append(relative.t())
+        rotations.append(rv.rotationMatrixToParameters(relative.C()))
+
+    if not rotations:
+        raise RuntimeError("No shared valid target poses for stereo baseline")
+    rotation = rv.parametersToRotationMatrix(
+        np.median(rotations, axis=0).reshape(3, 1))
+    translation = np.median(translations, axis=0).reshape(3, 1)
+    return sm.Transformation(sm.rt2Transform(rotation, translation))
+
+
+def stereoCalibrate(camL_geometry, camH_geometry, obslist,
+                    distortionActive=False, baseline=None):
+    # A shared pose needs two PnP solutions to seed the baseline, but only
+    # one to place the target once the baseline is known.
+    poses = []
+    for pair in obslist:
+        obsL, obsH = pair
+        left = camL_geometry.targetPose(obsL) if obsL is not None else None
+        right = camH_geometry.targetPose(obsH) if obsH is not None else None
+        if left is not None or right is not None:
+            poses.append((pair, left, right))
+
+    if not poses:
+        raise RuntimeError("No valid target poses for stereo baseline")
+    baseline_HL = initialBaseline(poses) if baseline is None else baseline
+    cameras = (camL_geometry, camH_geometry)
+    checkCalibration(cameras, [baseline_HL])
     #verbose output
     if sm.getLoggingLevel()==sm.LoggingLevel.Debug:
         dL = camL_geometry.geometry.projection().distortion().getParameters().flatten()
@@ -58,16 +76,10 @@ def stereoCalibrate(camL_geometry, camH_geometry, obslist, distortionActive=Fals
     baseline_dv = addPoseDesignVariable(problem, baseline_HL)
         
     #target pose dv for all target views (=T_camL_w)
-    target_pose_dvs = list()
-    for obsL, obsH in obslist:
-        if obsL is not None: #use camL if we have an obs for this one
-            success, T_t_cL = camL_geometry.geometry.estimateTransformation(obsL)
-        else:
-            success, T_t_cH = camH_geometry.geometry.estimateTransformation(obsH)
-            T_t_cL = T_t_cH*baseline_HL #apply baseline for the second camera
-            
-        target_pose_dv = addPoseDesignVariable(problem, T_t_cL)
-        target_pose_dvs.append(target_pose_dv)
+    views = []
+    for pair, left, right in poses:
+        pose = left if left is not None else right * baseline_HL
+        views.append((pair, addPoseDesignVariable(problem, pose)))
     
     #add camera dvs
     camL_geometry.setDvActiveStatus(True, distortionActive, False)
@@ -92,19 +104,19 @@ def stereoCalibrate(camL_geometry, camH_geometry, obslist, distortionActive=Fals
     #Add reprojection error terms for both cameras
     reprojectionErrors0 = []; reprojectionErrors1 = []
             
-    for cidx, cam in enumerate([camL_geometry, camH_geometry]):
-        sm.logDebug("stereoCalibration: adding camera error terms for {0} calibration targets".format(len(obslist)))
+    for cidx, cam in enumerate(cameras):
+        sm.logDebug("stereoCalibration: {} targets".format(len(views)))
 
         #get the image and target points corresponding to the frame
         target = cam.ctarget.detector.target()
         
         #add error terms for all observations
-        for view_id, obstuple in enumerate(obslist):
+        for obstuple, target_pose_dv in views:
             
             #add error terms if we have an observation for this cam
             obs=obstuple[cidx]
             if obs is not None:
-                T_cam_w = target_pose_dvs[view_id].toExpression().inverse()
+                T_cam_w = target_pose_dv.toExpression().inverse()
             
                 #add the baseline for the second camera
                 if cidx!=0:
@@ -179,10 +191,8 @@ def stereoCalibrate(camL_geometry, camH_geometry, obslist, distortionActive=Fals
     
     if success:
         baseline_HL = sm.Transformation(baseline_dv.toTransformationMatrix())
-        return success, baseline_HL
-    else:
-        #return the intiial guess if we fail
-        return success, baseline_HL
+    checkCalibration(cameras, [baseline_HL])
+    return success, baseline_HL
 
 
 def calibrateIntrinsics(cam_geometry, obslist, distortionActive=True, intrinsicsActive=True):
@@ -216,8 +226,10 @@ def calibrateIntrinsics(cam_geometry, obslist, distortionActive=True, intrinsics
     reprojectionErrors = [];    
     sm.logDebug("calibrateIntrinsics: adding camera error terms for {0} calibration targets".format(len(obslist)))
     target_pose_dvs=list()
-    for obs in obslist: 
-        success, T_t_c = cam_geometry.geometry.estimateTransformation(obs)
+    for obs in obslist:
+        T_t_c = cam_geometry.targetPose(obs)
+        if T_t_c is None:
+            continue
         target_pose_dv = addPoseDesignVariable(problem, T_t_c)
         target_pose_dvs.append(target_pose_dv)
         
@@ -232,6 +244,9 @@ def calibrateIntrinsics(cam_geometry, obslist, distortionActive=True, intrinsics
                 problem.addErrorTerm(rerr)
                 reprojectionErrors.append(rerr)
                                                     
+    if not reprojectionErrors:
+        sm.logError("No usable target poses for " + cam_geometry.dataset.topic)
+        return False
     sm.logDebug("calibrateIntrinsics: added {0} camera error terms".format(len(reprojectionErrors)))
     
     ############################################
@@ -272,6 +287,7 @@ def calibrateIntrinsics(cam_geometry, obslist, distortionActive=True, intrinsics
         sm.logDebug("calibrateIntrinsics: guess for intrinsics cam: {0}".format(p))
         sm.logDebug("calibrateIntrinsics: guess for distortion cam: {0}".format(d))
     
+    cam_geometry.checkIntrinsics()
     return success
 
 
@@ -318,6 +334,8 @@ def solveFullBatch(cameras, baseline_guesses, graph):
 
         #create a target pose dv for all target views (= T_cam0_w)
         T0 = graph.getTargetPoseGuess(timestamp, cameras, baseline_guesses)
+        if T0 is None:
+            continue
         target_pose_dv = addPoseDesignVariable(problem, T0)
         target_pose_dvs.append(target_pose_dv)
         
@@ -343,6 +361,8 @@ def solveFullBatch(cameras, baseline_guesses, graph):
                     problem.addErrorTerm(rerr)
                     reprojectionErrors.append(rerr)
                                                     
+    if not reprojectionErrors:
+        raise RuntimeError("No usable target poses for joint initialization")
     sm.logDebug("solveFullBatch: added {0} camera error terms".format(len(reprojectionErrors)))
     
     ############################################
@@ -380,5 +400,6 @@ def solveFullBatch(cameras, baseline_guesses, graph):
     for baseline_dv in baseline_dvs:
         baselines.append( sm.Transformation(baseline_dv.T()) )
     
+    checkCalibration(cameras, baselines)
     return success, baselines
 

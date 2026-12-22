@@ -90,18 +90,21 @@ class ObservationDatabase(object):
     def getAllViewTimestamps(self):
         return list(self.targetViews.keys())
 
-    def startWithOverlap(self, timestamps):
-        """Seed a stereo fit from a shared pose, keeping every other view."""
+    def startWithOverlap(self, timestamps, usable=None):
+        """Put the best usable shared view first, preserving other views."""
         def common(stamp):
             if len(self.getCamIdsAtTimestamp(stamp)) != 2:
                 return 0
             return len(self.getCornerIdsAtTime(stamp, 0) &
                        self.getCornerIdsAtTime(stamp, 1))
 
-        best = max(timestamps, key=common)
-        if common(best):
-            timestamps.remove(best)
-            timestamps.insert(0, best)
+        for stamp in sorted(timestamps, key=common, reverse=True):
+            if not common(stamp):
+                break
+            if usable is None or usable(stamp):
+                timestamps.remove(stamp)
+                timestamps.insert(0, stamp)
+                break
     
     #get a list of all cam_ids that see the target at the given time
     def getCamIdsAtTimestamp(self, timestamp):
