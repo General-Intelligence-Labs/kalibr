@@ -32,6 +32,43 @@ class StationCalibration(unittest.TestCase):
         db.startWithOverlap(stamps)
         self.assertEqual(stamps, [1, 2])
 
+    def test_interior_fit_uses_image_center_and_real_corner_ids(self):
+        import numpy as np
+        script = pathlib.Path(__file__).parents[1] / 'python/kalibr_calibrate_cameras'
+        trim = runpy.run_path(str(script), run_name='camera_cli')['interiorObservations']
+
+        def view(count):
+            points = {2*i: [960., 600.] for i in range(count)}
+            points[0] = [59.5, 599.5]  # exactly on the radius
+            points[3] = [1859.6, 599.5]
+            return SimpleNamespace(
+                imCols=lambda: 1920, imRows=lambda: 1200,
+                getCornersIdx=lambda: list(points),
+                getCornersImageFrame=lambda: np.array(list(points.values())),
+                removeImagePoint=points.pop)
+
+        supported, sparse = view(12), view(11)
+        self.assertEqual(trim([supported, sparse], 900, 'cam0'), [supported])
+        self.assertEqual(supported.getCornersIdx(), list(range(0, 24, 2)))
+        with self.assertRaisesRegex(RuntimeError, 'cam1'):
+            trim([sparse], 900, 'cam1')
+
+    def test_corner_radius_is_opt_in_and_only_for_free_equidistant_lenses(self):
+        import sys
+        from unittest.mock import patch
+        script = pathlib.Path(__file__).parents[1] / 'python/kalibr_calibrate_cameras'
+        parse = runpy.run_path(str(script), run_name='camera_cli')['parseArgs']
+        args = [str(script), '--topics', '/cam0', '--target', 'target.yaml',
+                '--models', 'pinhole-equi']
+        with patch.object(sys, 'argv', args):
+            self.assertIsNone(parse().max_corner_radius)
+        for radius, extra in [('0', []), ('nan', []), ('inf', []),
+                              ('900', ['--fixed-intrinsics', 'lenses.yaml']),
+                              ('900', ['--models', 'pinhole-radtan'])]:
+            with patch.object(sys, 'argv', args + ['--max-corner-radius', radius] + extra):
+                with self.assertRaises(SystemExit):
+                    parse()
+
     def test_observation_rejected_when_refinement_removes_pose_correspondences(self):
         import cv2
         import numpy as np

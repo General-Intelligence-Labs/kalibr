@@ -99,6 +99,8 @@ def parseArgs():
                                  help='Initialize stereo transforms from the fixed-intrinsics camchain')
     groupCalibrator.add_argument('--start-with-overlap', action='store_true',
                                  help='Start a seeded stereo fit with shared corners')
+    groupCalibrator.add_argument('--max-corner-radius', type=float, metavar='PX',
+                                 help='Limit equidistant lens fit to detections within PX of image center')
     groupCalibrator.add_argument('--seed', type=int, default=123, help='Seed for reproducible view shuffling')
     groupCalibrator.add_argument('--qr-tol', type=float, default=0.02, dest='qrTol', help='The tolerance on the factors of the QR decomposition (default: %(default)s)')
     groupCalibrator.add_argument('--mi-tol', type=float, default=0.2, dest='miTol', help='The tolerance on the mutual information for adding an image. Higher means fewer images will be added. Use -1 to force all images. (default: %(default)s)')
@@ -132,6 +134,11 @@ def parseArgs():
     #some checks
     if parsed.seed_fixed_baselines and not parsed.fixed_intrinsics:
         parser.error("--seed-fixed-baselines requires --fixed-intrinsics")
+    if parsed.max_corner_radius is not None:
+        if not np.isfinite(parsed.max_corner_radius) or parsed.max_corner_radius <= 0:
+            parser.error("--max-corner-radius must be finite and positive")
+        if parsed.fixed_intrinsics or any(model != 'pinhole-equi' for model in parsed.models):
+            parser.error("--max-corner-radius requires free pinhole-equi lenses")
     if len(parsed.topics) != len(parsed.models):
         sm.logError("Please specify exactly one camera model (--models) for each topic (--topics).")
         sys.exit(2)
@@ -146,6 +153,33 @@ def parseArgs():
         parsed.dontShowReport = True
     
     return parsed
+
+
+def interiorObservations(observations, radius, topic):
+    """Trim fresh detections before either the overlap graph or lens initialization sees them."""
+    kept = []
+    total = retained = 0
+    for obs in observations:
+        center = [(obs.imCols() - 1) / 2., (obs.imRows() - 1) / 2.]
+        pixels = np.asarray(obs.getCornersImageFrame())
+        indices = np.asarray(obs.getCornersIdx())
+        total += len(indices)
+        # Require redundant support for pose estimation after trimming the grid.
+        if len(indices) < 2 * acv_april.MINIMUM_POSE_CORNERS:
+            continue
+        inside = np.linalg.norm(pixels - center, axis=1) <= radius
+        count = np.count_nonzero(inside)
+        if count < 2 * acv_april.MINIMUM_POSE_CORNERS:
+            continue
+        for index in indices[~inside]:
+            obs.removeImagePoint(int(index))
+        retained += count
+        kept.append(obs)
+    print("{}: retained {}/{} corners in {}/{} views within {} px".format(
+        topic, retained, total, len(kept), len(observations), radius))
+    if not kept:
+        raise RuntimeError("No supported interior views for {}".format(topic))
+    return kept
 
 
 def initialBaselines(graph, cameras, seed_chain):
@@ -213,6 +247,9 @@ def main():
                 width, height = parameters.getResolution()
                 if any(obs.imCols() != width or obs.imRows() != height for obs in observations):
                     raise ValueError('Fixed intrinsics resolution differs from recorded images')
+
+            if parsed.max_corner_radius is not None:
+                observations = interiorObservations(observations, parsed.max_corner_radius, topic)
 
             #populate the database
             for obs in observations:
