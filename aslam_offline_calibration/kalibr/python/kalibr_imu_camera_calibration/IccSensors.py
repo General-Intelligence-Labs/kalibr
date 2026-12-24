@@ -121,6 +121,49 @@ class IccCamera():
         #options.filterCornerMinReprojError = 0.2
         self.detector = acv.GridDetector(self.camera.geometry, grid, options)        
 
+    def filterPinholePoses(self):
+        """Check each board pose before it seeds the spline or the gyro correlation."""
+        if (self.camConfig.getIntrinsics()[0] != 'pinhole' or
+                self.camConfig.getDistortion()[0] != 'equidistant' or
+                self.targetConfig.getTargetType() != 'aprilgrid'):
+            raise ValueError('--filter-pinhole-poses requires pinhole-equi cameras and an AprilGrid')
+
+        kept = []
+        total = retained = 0
+        for obs in self.targetObservations:
+            indices = np.asarray(obs.getCornersIdx(), dtype=int)
+            total += len(indices)
+            pose = obs.T_t_c().T()
+            if len(indices) < acv_april.MINIMUM_POSE_CORNERS or not np.isfinite(pose).all():
+                continue
+            # A bad partial-board PnP can imply a violent turn between two
+            # frames. Reject the whole pose if its typical error exceeds 3 px.
+            pixels = np.asarray(obs.getCornersImageFrame())
+            predicted = np.asarray(obs.getCornerReprojection(self.camera.geometry))
+            errors = np.linalg.norm(predicted - pixels, axis=1)
+            if not np.isfinite(errors).all() or np.median(errors) > 3.0:
+                continue
+
+            # T_t_c maps camera to target. Invert it for row-vector points.
+            # Keep the same forward margin as camera calibration's anchors.
+            # Near z=0 even a small pose update can flip a pinhole projection.
+            xyz = (np.asarray(obs.getCornersTargetFrame()) - pose[:3, 3]) @ pose[:3, :3]
+            forward = xyz[:, 2] > 0.06 * np.linalg.norm(xyz, axis=1)
+            supported = forward & (errors < 6.0)
+            count = np.count_nonzero(supported)
+            if count < acv_april.MINIMUM_POSE_CORNERS:
+                continue
+            for index in indices[~supported]:
+                obs.removeImagePoint(int(index))
+            retained += count
+            kept.append(obs)
+
+        print('{}: retained {}/{} moving views and {}/{} corners after pinhole pose checks'.format(
+            self.dataset.topic, len(kept), len(self.targetObservations), retained, total))
+        if len(kept) < 3:
+            raise ValueError('Too few supported AprilGrid poses for ' + self.dataset.topic)
+        self.targetObservations = kept
+
     def findOrientationPriorCameraToImu(self, imu, initial_extrinsic):
         print("")
         print("Estimating imu-camera rotation prior")

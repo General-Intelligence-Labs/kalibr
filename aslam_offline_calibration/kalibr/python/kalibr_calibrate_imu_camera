@@ -91,6 +91,8 @@ def parseArgs():
     
     #optimization options
     groupOpt = parser.add_argument_group('Optimization options')
+    groupOpt.add_argument('--filter-pinhole-poses', action='store_true',
+                          help='Check moving AprilGrid poses and pinhole projection support before time fitting')
     groupOpt.add_argument('--shared-camera-clock', action='store_true', help='Initialize all camera delays from the reference camera; keep every delay active during optimization')
     groupOpt.add_argument('--max-reference-gap', type=float, default=2.0, help='Maximum observation gap in the reference track (default: %(default)s; 0 disables for diagnostics)')
     groupOpt.add_argument('--min-track-duration', type=float, default=20, help='Minimum duration of the selected reference track in seconds')
@@ -179,6 +181,11 @@ def main():
     chain = kc.CameraChainParameters(parsed.chain_yaml)      
     chain.printDetails()   
     camChain = sens.IccCameraChain(chain, targetConfig, parsed)
+
+    if parsed.filter_pinhole_poses:
+        # Select the continuous interval from the observations we will fit.
+        for camera in camChain.camList:
+            camera.filterPinholePoses()
 
     if parsed.max_reference_gap:
         from kalibr_imu_camera_calibration.reference_track import select_reference_track

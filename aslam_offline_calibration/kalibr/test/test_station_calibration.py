@@ -15,6 +15,48 @@ calibration = importlib.import_module('kalibr_camera_calibration.CameraCalibrato
 
 
 class StationCalibration(unittest.TestCase):
+    def test_imu_pinhole_pose_filter_before_track_selection(self):
+        import numpy as np
+        from kalibr_imu_camera_calibration.IccSensors import IccCamera
+
+        # In target coordinates the camera looks along +x from (-1, 0, -1).
+        pose = np.array([[0., 0., 1., -1.], [0., 1., 0., 0.],
+                         [-1., 0., 0., -1.], [0., 0., 0., 1.]])
+
+        def view(median=0.5, count=6):
+            points = np.array([[0.1 * (i % 2), 0.1 * (i // 2), 0.] for i in range(count)]
+                              + [[-1.01, 0., 0.], [-0.99, 1., 0.], [0., 1., 0.]])
+            errors = np.zeros((len(points), 2))
+            errors[:, 0] = median
+            errors[-1, 0] = 6.
+            removed = []
+            return SimpleNamespace(
+                getCornersIdx=lambda: np.arange(len(points)) * 2,
+                T_t_c=lambda: SimpleNamespace(T=lambda: pose),
+                getCornersTargetFrame=lambda: points,
+                getCornersImageFrame=lambda: np.zeros_like(errors),
+                getCornerReprojection=lambda geometry: errors,
+                removeImagePoint=removed.append, removed=removed)
+
+        good = [view() for _ in range(3)]
+        camera = SimpleNamespace(
+            dataset=SimpleNamespace(topic='/cam0/image_raw'),
+            camConfig=SimpleNamespace(getIntrinsics=lambda: ('pinhole', []),
+                                      getDistortion=lambda: ('equidistant', [])),
+            targetConfig=SimpleNamespace(getTargetType=lambda: 'aprilgrid'),
+            camera=SimpleNamespace(geometry=object()),
+            targetObservations=good + [view(14.), view(np.nan), view(count=5)])
+        IccCamera.filterPinholePoses(camera)
+        self.assertEqual(camera.targetObservations, good)
+        for observation in good:
+            self.assertEqual(observation.removed, [12, 14, 16])
+        camera.targetObservations = [view(), view(), view(4.)]
+        with self.assertRaisesRegex(ValueError, 'Too few'):
+            IccCamera.filterPinholePoses(camera)
+        camera.camConfig.getIntrinsics = lambda: ('omni', [])
+        with self.assertRaisesRegex(ValueError, 'pinhole-equi'):
+            IccCamera.filterPinholePoses(camera)
+
     def test_stereo_starts_with_shared_corners(self):
         from kalibr_camera_calibration.ObsDb import ObservationDatabase
         db = ObservationDatabase()
