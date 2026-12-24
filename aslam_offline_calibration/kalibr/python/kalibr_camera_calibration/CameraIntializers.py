@@ -38,6 +38,15 @@ def initialBaseline(poses):
     return sm.Transformation(sm.rt2Transform(rotation, translation))
 
 
+def _checkPair(cameras, baseline):
+    checkCalibration(cameras, [baseline])
+    for camera in cameras:
+        lens = camera.geometry.projection()
+        if lens.fu() <= 0 or lens.fv() <= 0:
+            raise RuntimeError(
+                "Non-positive focal length for " + camera.dataset.topic)
+
+
 def stereoCalibrate(camL_geometry, camH_geometry, obslist,
                     distortionActive=False, baseline=None):
     # A shared pose needs two PnP solutions to seed the baseline, but only
@@ -54,7 +63,7 @@ def stereoCalibrate(camL_geometry, camH_geometry, obslist,
         raise RuntimeError("No valid target poses for stereo baseline")
     baseline_HL = initialBaseline(poses) if baseline is None else baseline
     cameras = (camL_geometry, camH_geometry)
-    checkCalibration(cameras, [baseline_HL])
+    _checkPair(cameras, baseline_HL)
     #verbose output
     if sm.getLoggingLevel()==sm.LoggingLevel.Debug:
         dL = camL_geometry.geometry.projection().distortion().getParameters().flatten()
@@ -162,14 +171,22 @@ def stereoCalibrate(camL_geometry, camH_geometry, obslist,
     
         sm.logDebug("baseline={0}".format(baseline_dv.toTransformationMatrix()))
     
-    try: 
+    # The optimizer mutates both lenses in place. A later pair can reuse
+    # either camera, including refinements from earlier successful pairs.
+    lenses = [cam.geometry.getParameters(True, True, False)
+              for cam in cameras]
+    try:
         retval = optimizer.optimize()
         if retval.linearSolverFailure:
-            sm.logError("stereoCalibrate: Optimization failed!")
-        success = not retval.linearSolverFailure
-    except:
-        sm.logError("stereoCalibrate: Optimization failed!")
-        success = False
+            raise RuntimeError("Linear solver failed")
+        candidate = sm.Transformation(baseline_dv.toTransformationMatrix())
+        _checkPair(cameras, candidate)
+    except Exception as error:
+        for camera, params in zip(cameras, lenses):
+            camera.geometry.setParameters(params, True, True, False)
+        sm.logError("stereoCalibrate: restored initial pair: {}".format(
+            error))
+        return False, baseline_HL
     
     if sm.getLoggingLevel()==sm.LoggingLevel.Debug:
         sm.logDebug("After optimization:")
@@ -189,10 +206,7 @@ def stereoCalibrate(camL_geometry, camH_geometry, obslist,
         sm.logDebug("guess for distortion camL: {0}".format(dL))
         sm.logDebug("guess for distortion camH: {0}".format(dH))    
     
-    if success:
-        baseline_HL = sm.Transformation(baseline_dv.toTransformationMatrix())
-    checkCalibration(cameras, [baseline_HL])
-    return success, baseline_HL
+    return True, candidate
 
 
 def calibrateIntrinsics(cam_geometry, obslist, distortionActive=True, intrinsicsActive=True):

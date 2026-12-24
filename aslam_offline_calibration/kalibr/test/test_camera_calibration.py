@@ -115,6 +115,83 @@ class PoseInitialization(unittest.TestCase):
         expected[0, 3] = -.064
         numpy.testing.assert_allclose(baseline.T(), expected, atol=1e-5)
 
+    def test_failed_pair_restores_both_lenses(self):
+        cameras = self.camera, self.make_camera()
+        for cam in cameras:
+            cam.fixedIntrinsics = False
+        pairs = [(self.board(-.1), self.board(-.164))]
+        matrix = numpy.eye(4)
+        matrix[0, 3] = -.063
+        seed = sm.Transformation(matrix)
+        initial = [
+            cam.geometry.getParameters(True, True, False)
+            for cam in cameras]
+
+        def fit():
+            for cam, params in zip(cameras, initial):
+                updated = params.copy()
+                updated[0] += 5.
+                updated[2] += 3.
+                updated[-1] += .01
+                if cam is cameras[1]:
+                    updated[axis] = focal
+                cam.geometry.setParameters(updated, True, True, False)
+            if failure == 'exception':
+                raise RuntimeError('pair solve failed')
+            return SimpleNamespace(
+                linearSolverFailure=failure == 'linear')
+
+        for axis, focal, failure in [
+                (0, -14., ''), (1, 0., ''), (1, numpy.nan, ''),
+                (0, 672., 'linear'), (0, 672., 'exception'),
+                (0, 672., 'baseline')]:
+            with self.subTest(axis=axis, focal=focal, failure=failure):
+                candidate = matrix.copy()
+                candidate[0, 3] = numpy.nan if failure == 'baseline' else -.064
+                with patch('aslam_backend.Optimizer2') as optimizer, patch(
+                        'aslam_backend.TransformationBasicDv.'
+                        'toTransformationMatrix', return_value=candidate):
+                    optimizer.return_value.optimize.side_effect = fit
+                    ok, baseline = kalibr_camera_calibration.stereoCalibrate(
+                        *cameras, pairs, True, seed)
+                self.assertFalse(ok)
+                numpy.testing.assert_array_equal(baseline.T(), seed.T())
+                for cam, params in zip(cameras, initial):
+                    numpy.testing.assert_array_equal(
+                        cam.geometry.getParameters(True, True, False),
+                        params)
+
+    def test_pair_keeps_valid_omni_refinement(self):
+        model = kalibr_common.AslamCamera(
+            'omni', [0., 667., 667., 959.5, 599.5], 'none', [],
+            [1920, 1200])
+        camera = calibration.CameraGeometry(
+            aslam_cv_backend.Omni, self.target,
+            SimpleNamespace(topic='/cam0'), geometry=model.geometry)
+        camera.fixedIntrinsics = False
+        pairs = [(self.board(-.1), self.board(-.164))]
+        seed = sm.Transformation()
+        candidate = numpy.eye(4)
+        candidate[0, 3] = -.064
+
+        def fit():
+            params = camera.geometry.getParameters(True, True, False)
+            params[1] = focal
+            camera.geometry.setParameters(params, True, True, False)
+            return SimpleNamespace(linearSolverFailure=False)
+
+        for focal in (671., -14.):
+            with patch('aslam_backend.Optimizer2') as optimizer, patch(
+                    'aslam_backend.TransformationBasicDv.'
+                    'toTransformationMatrix', return_value=candidate):
+                optimizer.return_value.optimize.side_effect = fit
+                ok, baseline = kalibr_camera_calibration.stereoCalibrate(
+                    camera, self.camera, pairs, baseline=seed)
+            self.assertEqual(ok, focal > 0)
+            numpy.testing.assert_allclose(
+                baseline.T(), candidate if ok else seed.T())
+            self.assertEqual(camera.geometry.projection().fu(), 671.)
+
     def test_batch_without_any_pose(self):
         graph = self.graph([self.edge()])
         with self.assertRaisesRegex(RuntimeError, 'No usable'):
